@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.7] - 2026-12-14
+
 ### Fixed
 - **Org policies are read for every project, as the policy in force.** The collector read
   project-level policies only for the first 20 projects of the scan, and with `get` (what is set
@@ -26,6 +28,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "constraint not configured" finding belongs to no project. Finding ids are unchanged.
   **Allowlist note:** a rule with `project_id` used to match these findings for every node (all of
   them had the first project); it now matches only the policy of that project.
+- **The risk level ignores suppression.** `assess_risk` computes the level from every finding,
+  suppressed or not: an allowlist can no longer turn an open Gemini key or an unremediated `CMN-001`
+  into level 1. `GEM-002` counts at level 4 only when the key can reach the Gemini API (a Maps-only
+  key is level 3). The coverage gate also watches compute (collector + `CM-001/005/006/007/009`,
+  `CMN-003`) and quota (`GEM-040/041`). See `docs/risk-model.md`.
 
 ### Changed
 - Removed the Codecov badge from the README: it has never shown data (`unknown` for both the
@@ -33,7 +40,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   upload action does not fail CI, so it silently reported nothing). Coverage stays visible in
   the CI log and in `docs/coverage.md`; re-enable Codecov only with a token and a coverage gate.
 
-
+## [0.1.6] - 2026-10-14
 
 ### Added
 - `AGENTS.md` and `skills/` — guidance and helper scripts for AI agents using the CLI.
