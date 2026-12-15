@@ -115,6 +115,10 @@ class OrgPolicy(BaseModel):
     resource: str
     constraint: str
     policy: dict[str, Any] = Field(default_factory=dict)
+    effective: bool = False
+    """``True``: the policy in force on ``resource`` (``getEffectivePolicy``, inherited from
+    folders and the organization included). ``False``: only what is set on ``resource``
+    itself (``get``; ``{}`` when nothing is set there)."""
 
 
 class VertexAIEndpoint(BaseModel):

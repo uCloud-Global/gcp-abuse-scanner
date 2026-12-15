@@ -268,7 +268,11 @@ class CMN005OrgSecurityPoliciesAbsent(BaseCheck):
 
         # Build a set of enforced constraints (non-empty policy)
         enforced_constraints: set[str] = set()
+        # Policies set on nodes (organization), not the effective per-project ones: an
+        # effective policy is never empty, so it would read as "configured".
         for policy in inventory.org_policies:
+            if policy.effective:
+                continue
             if policy.policy:  # non-empty dict means the policy is configured
                 enforced_constraints.add(policy.constraint)
 

@@ -8,6 +8,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- **Org policies are read for every project, as the policy in force.** The collector read
+  project-level policies only for the first 20 projects of the scan, and with `get` (what is set
+  on the project itself): a project without its own policy under an enforcing organization or
+  folder was reported by `CM-002` / `CM-011` as not enforced. Projects now get the **effective**
+  policy (`getEffectivePolicy`, inheritance included) of the two constraints evaluated per project,
+  for every project, in a pool of 8 workers with retries on 429/5xx. 2 calls per project instead
+  of 13 per project (capped at 20). The organization is still read with `get` for every relevant
+  constraint; `OrgPolicy.effective` tells both apart, and the org-level checks `CMN-005` and
+  `GEM-050` read only the policies set on nodes. A project whose policy cannot be read is a
+  coverage gap (`skipped_apis`), never "not enforced".
 - **`CM-002` / `CM-011` findings belong to the node their policy is set on.** Every org policy
   finding carried the first project of the scan as `resource.project_id`, also for the
   organization's policy and for the other projects' policies, so a report grouped by project listed
