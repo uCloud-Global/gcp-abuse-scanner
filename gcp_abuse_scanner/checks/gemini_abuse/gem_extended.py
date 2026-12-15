@@ -22,6 +22,7 @@ from collections import defaultdict
 from datetime import UTC, datetime, timedelta
 
 from gcp_abuse_scanner.checks.base import BaseCheck, CheckRegistry
+from gcp_abuse_scanner.checks.org_policy_state import constraint_state
 from gcp_abuse_scanner.models.finding import (
     Finding,
     FindingStatus,
@@ -50,6 +51,7 @@ _PUBLIC_MEMBERS = {"allUsers", "allAuthenticatedUsers"}
 _BROAD_PREFIXES = ("domain:", "group:")
 
 _SA_KEY_CREATION_CONSTRAINT = "constraints/iam.disableServiceAccountKeyCreation"
+_MANAGED_SA_KEY_CREATION_CONSTRAINT = "constraints/iam.managed.disableServiceAccountKeyCreation"
 
 
 # ---------------------------------------------------------------------------
@@ -1112,88 +1114,99 @@ class GEM050NoAPIKeyCreationRestriction(BaseCheck):
     def evaluate(self, inventory: ResourceInventory) -> list[Finding]:
         findings: list[Finding] = []
 
-        # Look for the constraint in org policies
-        # Policies set on nodes, not the effective per-project ones (never empty).
+        # In force on every project read (inheritance included), else set on the
+        # organization; the classic and the managed constraint both count. Unknown (nothing
+        # read) is a coverage gap, never a finding.
+        state = constraint_state(
+            inventory, _SA_KEY_CREATION_CONSTRAINT, _MANAGED_SA_KEY_CREATION_CONSTRAINT
+        )
+        if state.enforced is not False:
+            return findings
+
         matching_policies = [
             p
             for p in inventory.org_policies
             if p.constraint == _SA_KEY_CREATION_CONSTRAINT and not p.effective
         ]
+        resource = (
+            matching_policies[0].resource
+            if matching_policies
+            else (inventory.organization_id or "organization")
+        )
+        constraint_present = any(p.policy for p in matching_policies)
 
-        # If the constraint is absent entirely, or all matching policies are empty → FAIL
-        if not matching_policies or all(not p.policy for p in matching_policies):
-            # Use the first matching resource if available, else fall back to org
-            resource = (
-                matching_policies[0].resource
-                if matching_policies
-                else (inventory.organization_id or "organization")
-            )
-            constraint_present = bool(matching_policies)
-
-            findings.append(
-                Finding(
-                    finding_id=_make_id(
-                        self.check_id,
-                        inventory.organization_id or "org",
-                        _SA_KEY_CREATION_CONSTRAINT,
-                    ),
-                    check_id=self.check_id,
-                    vector=self.vector,
-                    title=self.title,
-                    severity=self.severity_base,
-                    status=FindingStatus.FAIL,
-                    exploitability_score=5.0,
-                    blast_radius="organization",
-                    resource=GCPResource(
-                        resource_type="orgpolicy.googleapis.com/Policy",
-                        resource_id=_SA_KEY_CREATION_CONSTRAINT,
-                        project_id=inventory.organization_id or "organization",
-                        region="global",
-                    ),
-                    evidence={
-                        "constraint": _SA_KEY_CREATION_CONSTRAINT,
-                        "resource": resource,
-                        "constraint_present": constraint_present,
-                        "policy": matching_policies[0].policy if matching_policies else {},
-                    },
-                    description=(
-                        f"The org policy constraint '{_SA_KEY_CREATION_CONSTRAINT}' is "
-                        + (
-                            "present but has an empty/unconfigured policy."
+        findings.append(
+            Finding(
+                finding_id=_make_id(
+                    self.check_id,
+                    inventory.organization_id or "org",
+                    _SA_KEY_CREATION_CONSTRAINT,
+                ),
+                check_id=self.check_id,
+                vector=self.vector,
+                title=self.title,
+                severity=self.severity_base,
+                status=FindingStatus.FAIL,
+                exploitability_score=5.0,
+                blast_radius="organization",
+                resource=GCPResource(
+                    resource_type="orgpolicy.googleapis.com/Policy",
+                    resource_id=_SA_KEY_CREATION_CONSTRAINT,
+                    project_id=inventory.organization_id or "organization",
+                    region="global",
+                ),
+                evidence={
+                    "constraint": _SA_KEY_CREATION_CONSTRAINT,
+                    "resource": resource,
+                    "constraint_present": constraint_present,
+                    "policy": matching_policies[0].policy if matching_policies else {},
+                    "source": state.source,
+                    "not_enforced_projects": state.not_enforced_projects[:50],
+                    "total_not_enforced_projects": len(state.not_enforced_projects),
+                },
+                description=(
+                    f"The org policy constraint '{_SA_KEY_CREATION_CONSTRAINT}' "
+                    + (
+                        f"(or its managed variant) is not in force on "
+                        f"{len(state.not_enforced_projects)} of the scanned projects."
+                        if state.source == "projects"
+                        else (
+                            "is set on the organization but enforces nothing."
                             if constraint_present
-                            else "absent from the organization."
+                            else "is absent from the organization."
                         )
-                        + " Without this policy, any project owner can create exportable "
-                        "service account keys that could be used to call Gemini APIs."
+                    )
+                    + " Without this policy, any project owner can create exportable "
+                    "service account keys that could be used to call Gemini APIs."
+                ),
+                impact=(
+                    "Without this org policy, developers can create user-managed SA keys "
+                    "that, if leaked, provide persistent Vertex AI / Gemini access."
+                ),
+                remediation=Remediation(
+                    summary=(
+                        "Apply the org policy constraint to disable service account key "
+                        "creation across the organization."
                     ),
-                    impact=(
-                        "Without this org policy, developers can create user-managed SA keys "
-                        "that, if leaked, provide persistent Vertex AI / Gemini access."
-                    ),
-                    remediation=Remediation(
-                        summary=(
-                            "Apply the org policy constraint to disable service account key "
-                            "creation across the organization."
-                        ),
-                        steps=[
-                            "Audit existing user-managed SA keys before enforcing the policy.",
-                            "Migrate workloads to Workload Identity Federation.",
-                            "Apply the constraint at the organization level.",
-                            "Use exceptions (folder/project overrides) only where strictly needed.",
-                        ],
-                        gcloud_commands=[
-                            "gcloud org-policies set-policy policy.yaml --organization=ORG_ID",
-                            "# policy.yaml:\n# name: organizations/ORG_ID/policies/iam.disableServiceAccountKeyCreation\n# spec:\n#   rules:\n#   - enforce: true",
-                        ],
-                        iac_reference="google_org_policy_policy",
-                        docs=[
-                            "https://cloud.google.com/resource-manager/docs/organization-policy/restricting-service-accounts#disable_service_account_key_creation"
-                        ],
-                        effort=RemediationEffort.MEDIUM,
-                    ),
-                    references=self.references,
-                )
+                    steps=[
+                        "Audit existing user-managed SA keys before enforcing the policy.",
+                        "Migrate workloads to Workload Identity Federation.",
+                        "Apply the constraint at the organization level.",
+                        "Use exceptions (folder/project overrides) only where strictly needed.",
+                    ],
+                    gcloud_commands=[
+                        "gcloud org-policies set-policy policy.yaml --organization=ORG_ID",
+                        "# policy.yaml:\n# name: organizations/ORG_ID/policies/iam.disableServiceAccountKeyCreation\n# spec:\n#   rules:\n#   - enforce: true",
+                    ],
+                    iac_reference="google_org_policy_policy",
+                    docs=[
+                        "https://cloud.google.com/resource-manager/docs/organization-policy/restricting-service-accounts#disable_service_account_key_creation"
+                    ],
+                    effort=RemediationEffort.MEDIUM,
+                ),
+                references=self.references,
             )
+        )
         return findings
 
 

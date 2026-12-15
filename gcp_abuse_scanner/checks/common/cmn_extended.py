@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 
 from gcp_abuse_scanner.checks.base import BaseCheck, CheckRegistry
+from gcp_abuse_scanner.checks.org_policy_state import constraint_state
 from gcp_abuse_scanner.models.finding import (
     Finding,
     FindingStatus,
@@ -244,6 +245,8 @@ class CMN004DefaultSAWithActiveKeys(BaseCheck):
 # CMN-005 — Critical org-level security policies are not enforced
 # ---------------------------------------------------------------------------
 
+_MANAGED_SA_KEY_CREATION = "constraints/iam.managed.disableServiceAccountKeyCreation"
+
 _CRITICAL_CONSTRAINTS = [
     "constraints/compute.vmExternalIpAccess",
     "constraints/iam.disableServiceAccountKeyCreation",
@@ -266,17 +269,27 @@ class CMN005OrgSecurityPoliciesAbsent(BaseCheck):
     def evaluate(self, inventory: ResourceInventory) -> list[Finding]:
         findings: list[Finding] = []
 
-        # Build a set of enforced constraints (non-empty policy)
+        # Each constraint: in force on every project read (inheritance included), else set
+        # on the organization (org_policy_state). A constraint nothing was read for is
+        # unknown: neither enforced nor counted as missing.
         enforced_constraints: set[str] = set()
-        # Policies set on nodes (organization), not the effective per-project ones: an
-        # effective policy is never empty, so it would read as "configured".
-        for policy in inventory.org_policies:
-            if policy.effective:
-                continue
-            if policy.policy:  # non-empty dict means the policy is configured
-                enforced_constraints.add(policy.constraint)
-
-        not_enforced = [c for c in _CRITICAL_CONSTRAINTS if c not in enforced_constraints]
+        not_enforced: list[str] = []
+        unknown: list[str] = []
+        sources: set[str] = set()
+        for constraint in _CRITICAL_CONSTRAINTS:
+            variants = (
+                (constraint, _MANAGED_SA_KEY_CREATION)
+                if constraint == "constraints/iam.disableServiceAccountKeyCreation"
+                else (constraint,)
+            )
+            state = constraint_state(inventory, *variants)
+            sources.add(state.source)
+            if state.enforced is None:
+                unknown.append(constraint)
+            elif state.enforced:
+                enforced_constraints.add(constraint)
+            else:
+                not_enforced.append(constraint)
 
         # Only raise a finding when 2 or more critical constraints are absent
         if len(not_enforced) < 2:
@@ -306,6 +319,8 @@ class CMN005OrgSecurityPoliciesAbsent(BaseCheck):
                     "enforced_constraints": sorted(enforced_constraints),
                     "total_critical_checked": len(_CRITICAL_CONSTRAINTS),
                     "total_not_enforced": len(not_enforced),
+                    "unknown_constraints": unknown,
+                    "source": sorted(sources - {"unknown"}),
                 },
                 description=(
                     f"{len(not_enforced)} of {len(_CRITICAL_CONSTRAINTS)} critical org-level "
