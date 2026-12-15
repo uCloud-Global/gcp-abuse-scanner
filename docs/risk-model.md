@@ -86,7 +86,7 @@ how many projects are in scope:
 
 **It floors at 0, which hides everything below.** On a single-project scan the baseline is 10, so
 one CRITICAL (10 points) already reports `0.0` — and so does 11 CRITICAL. Measured on
-`prj-n-ucbr-lab-ms` (18 findings: 2 CRITICAL, 11 HIGH, 5 MEDIUM): `penalty = 85`,
+a real project (18 findings: 2 CRITICAL, 11 HIGH, 5 MEDIUM): `penalty = 85`,
 `raw = 100 − 850 = −750` → `0.0`. The floor cannot tell "something is off" from "this is the worst
 report I have ever seen". The `20` constant is also stale — it dates from when the tool had ~25
 checks; there are now 50.
