@@ -11,7 +11,7 @@
 #   bash scripts/enable_apis.sh --org ORG_ID --scanner-project SCANNER_PROJECT --skip-project-apis
 #
 # Options:
-#   --org ORG_ID              GCP organization ID (e.g. 822344232743)
+#   --org ORG_ID              GCP organization ID (e.g. 123456789012)
 #   --scanner-project ID      Project where the scanner runs / SA lives
 #   --projects "a,b,c"        Comma-separated list of project IDs to enable project-level APIs
 #                             (alternative to --org; skips project enumeration)
