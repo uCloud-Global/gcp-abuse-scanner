@@ -45,15 +45,25 @@ _RELEVANT_CONSTRAINTS = [
     "constraints/run.allowedVPCEgress",
     "constraints/aiplatform.allowedModels",
     "constraints/compute.restrictProtocolForwardingCreationForTypes",
+    "constraints/iam.managed.disableServiceAccountKeyCreation",
 ]
 
+
+MANAGED_SA_KEY_CREATION = "constraints/iam.managed.disableServiceAccountKeyCreation"
+"""Managed variant of ``iam.disableServiceAccountKeyCreation``; enforced by default in
+organizations created since 2024 ("secure by default")."""
 
 PROJECT_CONSTRAINTS: tuple[str, ...] = (
     "constraints/compute.vmExternalIpAccess",
     "constraints/gcp.resourceLocations",
+    "constraints/iam.disableServiceAccountKeyCreation",
+    MANAGED_SA_KEY_CREATION,
+    "constraints/compute.skipDefaultNetworkCreation",
+    "constraints/iam.allowedPolicyMemberDomains",
 )
-"""Constraints evaluated per project (CM-002, CM-011): their effective policy is read for
-every project of the scan."""
+"""Constraints whose effective policy is read for every project of the scan: CM-002 and
+CM-011 evaluate them per project; GEM-050 and CMN-005 use them when the organization's own
+policies are not read (folder or project scans) and to see what projects actually inherit."""
 
 MAX_WORKERS = 8
 """Concurrent project reads (each with its own client)."""
@@ -130,17 +140,20 @@ class OrgPolicyCollector(BaseCollector):
             if api is None:
                 return [], "orgpolicy client unavailable"
             policies: list[OrgPolicy] = []
-            try:
-                for constraint in PROJECT_CONSTRAINTS:
-                    name = (
-                        f"projects/{project_id}/policies/{constraint.removeprefix('constraints/')}"
-                    )
+            for constraint in PROJECT_CONSTRAINTS:
+                name = f"projects/{project_id}/policies/{constraint.removeprefix('constraints/')}"
+                try:
                     policy = (
                         api.projects()
                         .policies()
                         .getEffectivePolicy(name=name)
                         .execute(num_retries=RETRIES)
                     )
+                except Exception as exc:
+                    if _is_not_found(exc):
+                        continue  # a constraint this organization does not have
+                    return [], _fmt_exc(exc)
+                try:
                     policies.append(
                         OrgPolicy(
                             resource=f"projects/{project_id}",
@@ -149,8 +162,8 @@ class OrgPolicyCollector(BaseCollector):
                             effective=True,
                         )
                     )
-            except Exception as exc:
-                return [], _fmt_exc(exc)
+                except Exception as exc:  # an unexpected payload is a gap, not a crash
+                    return [], _fmt_exc(exc)
             return policies, None
 
         workers = max(1, min(MAX_WORKERS, len(project_ids)))

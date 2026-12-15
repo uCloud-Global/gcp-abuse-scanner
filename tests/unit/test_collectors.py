@@ -580,15 +580,38 @@ class TestOrgPolicyEffectiveProjects:
         assert "projects/proj-a" not in flagged
         assert "projects/proj-b" in flagged
 
-    def test_org_level_checks_ignore_effective_project_policies(self):
+    def test_org_level_checks_use_what_projects_inherit(self):
         from gcp_abuse_scanner.checks.common.cmn_extended import CMN005OrgSecurityPoliciesAbsent
 
-        # Effective policies are never empty; CMN-005 must still see the organization's
-        # policies as not set.
+        # The organization sets nothing itself, but every project inherits enforcement (a
+        # folder above them): CMN-005 does not report it.
         inv, _, _ = self._collect(
             ["proj-a"], {"spec": {"rules": [{"enforce": True}]}}, organization_id="123"
         )
-        assert CMN005OrgSecurityPoliciesAbsent().evaluate(inv)
+        assert CMN005OrgSecurityPoliciesAbsent().evaluate(inv) == []
+        # Nothing in force anywhere: reported, with the evidence of where it was read.
+        inv, _, _ = self._collect(["proj-a"], {"spec": {"rules": [{"allowAll": True}]}})
+        [finding] = CMN005OrgSecurityPoliciesAbsent().evaluate(inv)
+        assert finding.evidence["source"] == ["projects"]
+        assert finding.evidence["total_not_enforced"] == 4
+
+    def test_a_constraint_the_org_lacks_does_not_hide_the_others(self):
+        def effective(name: str) -> dict:
+            if "iam.managed." in name:
+                raise RuntimeError("HTTP 404 Not Found")
+            return {"spec": {"rules": [{"enforce": True}]}}
+
+        inv, _, constraints = self._collect(["proj-a"], effective)
+        assert inv.skipped_apis == {}
+        read = {p.constraint for p in inv.org_policies if p.effective}
+        assert read == set(constraints) - {
+            "constraints/iam.managed.disableServiceAccountKeyCreation"
+        }
+
+    def test_an_unexpected_payload_is_a_gap(self):
+        inv, _, _ = self._collect(["proj-a"], ["not", "a", "dict"])
+        assert "orgpolicy.googleapis.com" in inv.skipped_apis.get("proj-a", [])
+        assert not [p for p in inv.org_policies if p.effective]
 
 
 # ─────────────────────────────────────────────────────────────────────────────

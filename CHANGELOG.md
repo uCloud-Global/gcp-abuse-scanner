@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **`GEM-050` and `CMN-005` read what projects actually inherit.** They looked only at the
+  policies set on the organization, and folder or project scans read none: both reported every
+  constraint as absent, even when it was enforced from above (found in production: `GEM-050` on a
+  folder whose projects inherit `iam.disableServiceAccountKeyCreation`). A constraint is now
+  enforced when it is in force on **every** project whose effective policy was read; without
+  project data, the organization's own policy decides; with neither, it is unknown and never
+  reported (a coverage gap, not "not enforced"). `GEM-050` evidence adds `source` and
+  `not_enforced_projects`; `CMN-005` adds `unknown_constraints` and `source`. Finding ids are
+  unchanged.
+- **"Enforced" means enforcing, not configured.** A policy with `enforce: false` or `allowAll`
+  counted as enforced. `checks/org_policy_state.py` decides from the rules: `enforce`/`denyAll`
+  or non-empty `allowedValues`/`deniedValues`, without a tag `condition`.
+- **The managed constraint counts.** `iam.managed.disableServiceAccountKeyCreation` (enforced by
+  default in organizations created since 2024) satisfies `GEM-050` and `CMN-005` like the classic
+  one. A constraint an organization lacks (404) is skipped for that project instead of making
+  the whole project unreadable.
+
+### Changed
+- The org policy collector reads, per project, the effective policy of 6 constraints (was 2):
+  the two of `CM-002`/`CM-011` plus those of `GEM-050`/`CMN-005` and the managed variant.
+
 ## [0.1.7] - 2026-12-14
 
 ### Fixed

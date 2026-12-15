@@ -681,13 +681,93 @@ class TestGEM050NoAPIKeyCreationRestriction:
     def test_fail_when_sa_key_creation_not_restricted(
         self, empty_inventory_with_org: ResourceInventory
     ) -> None:
-        # No org policies at all
+        # The organization was read and sets nothing (404 -> {}).
+        empty_inventory_with_org.org_policies.append(
+            OrgPolicy(
+                resource="organizations/org-123456",
+                constraint="constraints/iam.disableServiceAccountKeyCreation",
+                policy={},
+            )
+        )
         check = GEM050NoAPIKeyCreationRestriction()
         findings = check.evaluate(empty_inventory_with_org)
         assert len(findings) == 1
         assert findings[0].check_id == "GEM-050"
         assert findings[0].status == FindingStatus.FAIL
         assert findings[0].evidence["constraint_present"] is False
+        assert findings[0].evidence["source"] == "organization"
+
+    def test_nothing_read_is_not_a_finding(
+        self, empty_inventory_with_org: ResourceInventory
+    ) -> None:
+        """No policy was read (collector failed or did not run): a coverage gap."""
+        assert GEM050NoAPIKeyCreationRestriction().evaluate(empty_inventory_with_org) == []
+
+    def test_org_policy_that_enforces_nothing_is_a_finding(
+        self, empty_inventory_with_org: ResourceInventory
+    ) -> None:
+        empty_inventory_with_org.org_policies.append(
+            OrgPolicy(
+                resource="organizations/org-123456",
+                constraint="constraints/iam.disableServiceAccountKeyCreation",
+                policy={"spec": {"rules": [{"enforce": False}]}},
+            )
+        )
+        [finding] = GEM050NoAPIKeyCreationRestriction().evaluate(empty_inventory_with_org)
+        assert finding.evidence["constraint_present"] is True
+
+    def test_managed_variant_counts(self, empty_inventory_with_org: ResourceInventory) -> None:
+        empty_inventory_with_org.org_policies += [
+            OrgPolicy(
+                resource="organizations/org-123456",
+                constraint="constraints/iam.disableServiceAccountKeyCreation",
+                policy={},
+            ),
+            OrgPolicy(
+                resource="organizations/org-123456",
+                constraint="constraints/iam.managed.disableServiceAccountKeyCreation",
+                policy={"spec": {"rules": [{"enforce": True}]}},
+            ),
+        ]
+        assert GEM050NoAPIKeyCreationRestriction().evaluate(empty_inventory_with_org) == []
+
+    @staticmethod
+    def _effective(project: str, constraint: str, enforce: bool) -> OrgPolicy:
+        return OrgPolicy(
+            resource=f"projects/{project}",
+            constraint=constraint,
+            policy={"spec": {"rules": [{"enforce": enforce}]}},
+            effective=True,
+        )
+
+    def test_folder_scan_with_inherited_enforcement_passes(self) -> None:
+        """Folder or project scans read no organization policy: what each project inherits
+        decides (found in the lab: an enforced constraint was reported as absent)."""
+        inventory = ResourceInventory(
+            project_ids=["p1", "p2"],
+            org_policies=[
+                self._effective("p1", "constraints/iam.disableServiceAccountKeyCreation", True),
+                self._effective("p2", "constraints/iam.disableServiceAccountKeyCreation", False),
+                self._effective(
+                    "p2", "constraints/iam.managed.disableServiceAccountKeyCreation", True
+                ),
+            ],
+        )
+        assert GEM050NoAPIKeyCreationRestriction().evaluate(inventory) == []
+
+    def test_projects_without_enforcement_are_listed(self) -> None:
+        inventory = ResourceInventory(
+            project_ids=["p1", "p2"],
+            org_policies=[
+                self._effective("p1", "constraints/iam.disableServiceAccountKeyCreation", True),
+                self._effective("p2", "constraints/iam.disableServiceAccountKeyCreation", False),
+            ],
+        )
+        [finding] = GEM050NoAPIKeyCreationRestriction().evaluate(inventory)
+        assert finding.evidence["source"] == "projects"
+        assert finding.evidence["not_enforced_projects"] == ["p2"]
+        # Same id as before: suppressions and caches keep working.
+        assert finding.finding_id.startswith("GEM-050-")
 
     def test_pass_when_sa_key_creation_restricted(
         self, empty_inventory_with_org: ResourceInventory
@@ -878,13 +958,52 @@ class TestCMN005OrgSecurityPoliciesAbsent:
     def test_fail_when_multiple_policies_absent(
         self, empty_inventory_with_org: ResourceInventory
     ) -> None:
-        # No org policies at all — all 4 critical constraints are missing
+        # The organization was read and sets none of the 4 critical constraints (404 -> {}).
+        for constraint in (
+            "constraints/compute.vmExternalIpAccess",
+            "constraints/iam.disableServiceAccountKeyCreation",
+            "constraints/compute.skipDefaultNetworkCreation",
+            "constraints/iam.allowedPolicyMemberDomains",
+        ):
+            empty_inventory_with_org.org_policies.append(
+                OrgPolicy(resource="organizations/org-123456", constraint=constraint, policy={})
+            )
         check = CMN005OrgSecurityPoliciesAbsent()
         findings = check.evaluate(empty_inventory_with_org)
         assert len(findings) == 1
         assert findings[0].check_id == "CMN-005"
         assert findings[0].status == FindingStatus.FAIL
-        assert findings[0].evidence["total_not_enforced"] >= 2
+        assert findings[0].evidence["total_not_enforced"] == 4
+        assert findings[0].evidence["unknown_constraints"] == []
+
+    def test_nothing_read_is_not_a_finding(
+        self, empty_inventory_with_org: ResourceInventory
+    ) -> None:
+        assert CMN005OrgSecurityPoliciesAbsent().evaluate(empty_inventory_with_org) == []
+
+    def test_configured_but_not_enforcing_counts_as_missing(
+        self, empty_inventory_with_org: ResourceInventory
+    ) -> None:
+        """A policy that exists but enforces nothing (enforce: false, allowAll) was counted
+        as enforced until 0.1.7."""
+        for constraint, rule in (
+            ("constraints/compute.vmExternalIpAccess", {"allowAll": True}),
+            ("constraints/iam.disableServiceAccountKeyCreation", {"enforce": False}),
+            ("constraints/compute.skipDefaultNetworkCreation", {"enforce": True}),
+            ("constraints/iam.allowedPolicyMemberDomains", {"values": {"allowedValues": ["C0x"]}}),
+        ):
+            empty_inventory_with_org.org_policies.append(
+                OrgPolicy(
+                    resource="organizations/org-123456",
+                    constraint=constraint,
+                    policy={"spec": {"rules": [rule]}},
+                )
+            )
+        [finding] = CMN005OrgSecurityPoliciesAbsent().evaluate(empty_inventory_with_org)
+        assert sorted(finding.evidence["not_enforced_constraints"]) == [
+            "constraints/compute.vmExternalIpAccess",
+            "constraints/iam.disableServiceAccountKeyCreation",
+        ]
 
     def test_pass_when_all_policies_enforced(
         self, empty_inventory_with_org: ResourceInventory
