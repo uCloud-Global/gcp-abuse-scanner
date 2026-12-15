@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **`CM-002` / `CM-011` findings belong to the node their policy is set on.** Every org policy
+  finding carried the first project of the scan as `resource.project_id`, also for the
+  organization's policy and for the other projects' policies, so a report grouped by project listed
+  them all under one unrelated project. Now `projects/<id>` → that project; organizations and
+  folders → no project (`""`), with `resource_type` `Organization`, `Folder` or `Project`. The
+  "constraint not configured" finding belongs to no project. Finding ids are unchanged.
+  **Allowlist note:** a rule with `project_id` used to match these findings for every node (all of
+  them had the first project); it now matches only the policy of that project.
+
 ### Changed
 - Removed the Codecov badge from the README: it has never shown data (`unknown` for both the
   organization and the previous personal slug — the workflow has no `CODECOV_TOKEN`, and the

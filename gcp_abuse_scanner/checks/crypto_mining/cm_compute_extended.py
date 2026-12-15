@@ -48,6 +48,26 @@ def _make_id(check_id: str, project_id: str, resource: str) -> str:
     return f"{check_id}-{project_id}-{h}"
 
 
+_NODE_TYPES = {
+    "organizations": "cloudresourcemanager.googleapis.com/Organization",
+    "folders": "cloudresourcemanager.googleapis.com/Folder",
+    "projects": "cloudresourcemanager.googleapis.com/Project",
+}
+
+
+def _policy_node(resource: str) -> tuple[str, str]:
+    """``(resource_type, project_id)`` of the node an org policy is set on.
+
+    A policy read on ``projects/<id>`` belongs to that project; one on an organization or a
+    folder belongs to no project (``""``). Before 0.1.7 every org policy finding carried the
+    first project of the scan, also for the organization and for the other projects.
+    """
+    kind, _, rest = resource.partition("/")
+    resource_type = _NODE_TYPES.get(kind, _NODE_TYPES["organizations"])
+    project_id = rest.split("/", 1)[0] if kind == "projects" and rest else ""
+    return resource_type, project_id
+
+
 def _org_policy_is_restricted(policy: OrgPolicy) -> bool:
     """Return True if the org policy has a meaningful restrictive rule."""
     spec = policy.policy.get("spec", {})
@@ -106,10 +126,12 @@ class CM002OrgPolicyExternalIPNotRestricted(BaseCheck):
                 if inventory.organization_id
                 else "unknown-org"
             )
-            project_id = inventory.project_ids[0] if inventory.project_ids else "unknown"
+            # The id keeps the first project so suppressions and caches stay stable; the
+            # finding itself belongs to no project (organization level, or no org id).
+            id_project = inventory.project_ids[0] if inventory.project_ids else "unknown"
             findings.append(
                 Finding(
-                    finding_id=_make_id(self.check_id, project_id, resource_id),
+                    finding_id=_make_id(self.check_id, id_project, resource_id),
                     check_id=self.check_id,
                     vector=self.vector,
                     title=self.title,
@@ -120,7 +142,7 @@ class CM002OrgPolicyExternalIPNotRestricted(BaseCheck):
                     resource=GCPResource(
                         resource_type="cloudresourcemanager.googleapis.com/Organization",
                         resource_id=resource_id,
-                        project_id=project_id,
+                        project_id="",
                         organization_id=inventory.organization_id,
                     ),
                     evidence={
@@ -182,9 +204,9 @@ class CM002OrgPolicyExternalIPNotRestricted(BaseCheck):
                     exploitability_score=7.0,
                     blast_radius="organization",
                     resource=GCPResource(
-                        resource_type="cloudresourcemanager.googleapis.com/Organization",
+                        resource_type=_policy_node(policy.resource)[0],
                         resource_id=policy.resource,
-                        project_id=inventory.project_ids[0] if inventory.project_ids else "unknown",
+                        project_id=_policy_node(policy.resource)[1],
                         organization_id=inventory.organization_id,
                     ),
                     evidence={
@@ -630,10 +652,12 @@ class CM011NoResourceLocationRestriction(BaseCheck):
                 if inventory.organization_id
                 else "unknown-org"
             )
-            project_id = inventory.project_ids[0] if inventory.project_ids else "unknown"
+            # The id keeps the first project so suppressions and caches stay stable; the
+            # finding itself belongs to no project (organization level, or no org id).
+            id_project = inventory.project_ids[0] if inventory.project_ids else "unknown"
             findings.append(
                 Finding(
-                    finding_id=_make_id(self.check_id, project_id, resource_id),
+                    finding_id=_make_id(self.check_id, id_project, resource_id),
                     check_id=self.check_id,
                     vector=self.vector,
                     title=self.title,
@@ -644,7 +668,7 @@ class CM011NoResourceLocationRestriction(BaseCheck):
                     resource=GCPResource(
                         resource_type="cloudresourcemanager.googleapis.com/Organization",
                         resource_id=resource_id,
-                        project_id=project_id,
+                        project_id="",
                         organization_id=inventory.organization_id,
                     ),
                     evidence={
@@ -710,9 +734,9 @@ class CM011NoResourceLocationRestriction(BaseCheck):
                     exploitability_score=4.5,
                     blast_radius="organization",
                     resource=GCPResource(
-                        resource_type="cloudresourcemanager.googleapis.com/Organization",
+                        resource_type=_policy_node(policy.resource)[0],
                         resource_id=policy.resource,
-                        project_id=inventory.project_ids[0] if inventory.project_ids else "unknown",
+                        project_id=_policy_node(policy.resource)[1],
                         organization_id=inventory.organization_id,
                     ),
                     evidence={
