@@ -1113,8 +1113,11 @@ class GEM050NoAPIKeyCreationRestriction(BaseCheck):
         findings: list[Finding] = []
 
         # Look for the constraint in org policies
+        # Policies set on nodes, not the effective per-project ones (never empty).
         matching_policies = [
-            p for p in inventory.org_policies if p.constraint == _SA_KEY_CREATION_CONSTRAINT
+            p
+            for p in inventory.org_policies
+            if p.constraint == _SA_KEY_CREATION_CONSTRAINT and not p.effective
         ]
 
         # If the constraint is absent entirely, or all matching policies are empty → FAIL

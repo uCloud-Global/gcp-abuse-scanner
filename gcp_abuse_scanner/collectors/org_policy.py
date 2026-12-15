@@ -1,9 +1,26 @@
-"""Org Policy collector — reads Organization Policy constraints."""
+"""Org Policy collector — reads Organization Policy constraints.
+
+* **Organization:** the policies set on the organization itself (``get``), for every
+  relevant constraint. ``{}`` records "not set there" (the org-level checks CMN-005 and
+  GEM-050 read these).
+* **Projects:** the policy in force (``getEffectivePolicy``) of the constraints the checks
+  evaluate per project (CM-002, CM-011), for **every** project of the scan. The effective
+  policy includes what a project inherits from its folders and organization: a project
+  without its own policy under an enforcing organization is enforced. Until 0.1.6 only the
+  first 20 projects were read, with ``get``, so a project that inherited an enforced policy
+  was reported as not enforced.
+
+Project reads run in a small thread pool (one client per thread) and retry 429/5xx with
+backoff. A project whose policy cannot be read records a coverage gap and no entry: an
+unreadable policy is never an absent one.
+"""
 
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from typing import TYPE_CHECKING, Any
 
 from gcp_abuse_scanner.collectors.base import BaseCollector, _fmt_exc
 from gcp_abuse_scanner.models.inventory import OrgPolicy, ResourceInventory
@@ -29,6 +46,20 @@ _RELEVANT_CONSTRAINTS = [
     "constraints/aiplatform.allowedModels",
     "constraints/compute.restrictProtocolForwardingCreationForTypes",
 ]
+
+
+PROJECT_CONSTRAINTS: tuple[str, ...] = (
+    "constraints/compute.vmExternalIpAccess",
+    "constraints/gcp.resourceLocations",
+)
+"""Constraints evaluated per project (CM-002, CM-011): their effective policy is read for
+every project of the scan."""
+
+MAX_WORKERS = 8
+"""Concurrent project reads (each with its own client)."""
+
+RETRIES = 3
+"""``execute(num_retries=...)``: googleapiclient retries 429 and 5xx with backoff."""
 
 
 def _is_not_found(exc: Exception) -> bool:
@@ -61,31 +92,76 @@ class OrgPolicyCollector(BaseCollector):
         if orgpolicy is None:
             return
 
-        # Collect at org level if available
-        resources_to_check: list[str] = []
         if organization_id:
-            resources_to_check.append(f"organizations/{organization_id}")
-
-        # Also check at project level for project-specific overrides
-        for project_id in project_ids[:20]:  # cap to avoid quota exhaustion
-            resources_to_check.append(f"projects/{project_id}")
-
-        for resource in resources_to_check:
+            resource = f"organizations/{organization_id}"
             try:
                 self._collect_policies(orgpolicy, inventory, resource)
             except Exception as exc:
                 fmt = _fmt_exc(exc)
                 logger.warning("Org Policy collection failed for %s: %s", resource, fmt)
-                # An unreadable policy is not an absent policy: CM-002/CM-011/GEM-050/CMN-005
-                # must not report "not enforced" from a failed read.
-                if resource.startswith("projects/"):
-                    self.record_skipped_api(
-                        inventory, resource.split("/")[-1], "orgpolicy.googleapis.com", fmt
+                # An unreadable policy is not an absent policy: CMN-005/GEM-050 must not
+                # report "not enforced" from a failed read.
+                self.record_collector_error(
+                    inventory, None, f"org policy unreadable for {resource}: {fmt}"
+                )
+
+        self._collect_effective(inventory, project_ids, orgpolicy)
+
+    def _collect_effective(
+        self, inventory: ResourceInventory, project_ids: list[str], first_client: Any
+    ) -> None:
+        """Effective policy of :data:`PROJECT_CONSTRAINTS` for every project."""
+        if not project_ids:
+            return
+        local = threading.local()
+        clients = [first_client]  # the first worker reuses the client already built
+        lock = threading.Lock()
+
+        def client() -> Any:
+            if not hasattr(local, "api"):
+                with lock:
+                    local.api = clients.pop() if clients else None
+                if local.api is None:
+                    local.api = self.build_client(inventory, "orgpolicy", "v2")
+            return local.api
+
+        def read(project_id: str) -> tuple[list[OrgPolicy], str | None]:
+            api = client()
+            if api is None:
+                return [], "orgpolicy client unavailable"
+            policies: list[OrgPolicy] = []
+            try:
+                for constraint in PROJECT_CONSTRAINTS:
+                    name = (
+                        f"projects/{project_id}/policies/{constraint.removeprefix('constraints/')}"
                     )
-                else:
-                    self.record_collector_error(
-                        inventory, None, f"org policy unreadable for {resource}: {fmt}"
+                    policy = (
+                        api.projects()
+                        .policies()
+                        .getEffectivePolicy(name=name)
+                        .execute(num_retries=RETRIES)
                     )
+                    policies.append(
+                        OrgPolicy(
+                            resource=f"projects/{project_id}",
+                            constraint=constraint,
+                            policy=policy or {},
+                            effective=True,
+                        )
+                    )
+            except Exception as exc:
+                return [], _fmt_exc(exc)
+            return policies, None
+
+        workers = max(1, min(MAX_WORKERS, len(project_ids)))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(read, project_ids))
+        for project_id, (policies, error) in zip(project_ids, results, strict=True):
+            if error is not None:
+                logger.warning("Effective org policy unreadable for %s: %s", project_id, error)
+                self.record_skipped_api(inventory, project_id, "orgpolicy.googleapis.com", error)
+                continue
+            inventory.org_policies.extend(policies)
 
     def _collect_policies(
         self, orgpolicy: object, inventory: ResourceInventory, resource: str

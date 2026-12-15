@@ -515,6 +515,82 @@ class TestOrgPolicyCollector:
         assert len(empty_policies) > 0
 
 
+class TestOrgPolicyEffectiveProjects:
+    """Every project's effective policy (no 20-project cap; inheritance included)."""
+
+    def _collect(self, projects: list[str], effective: object, organization_id: str | None = None):
+        from gcp_abuse_scanner.collectors.org_policy import (
+            PROJECT_CONSTRAINTS,
+            OrgPolicyCollector,
+        )
+
+        inv = ResourceInventory(project_ids=projects)
+        names: list[str] = []
+        with patch("googleapiclient.discovery.build") as mock_build:
+            client = MagicMock()
+            mock_build.return_value = client
+            client.organizations().policies().get().execute.return_value = {}
+
+            def effective_policy(name: str) -> MagicMock:
+                names.append(name)
+                request = MagicMock()
+                if callable(effective):
+                    request.execute.side_effect = lambda num_retries=0: effective(name)
+                else:
+                    request.execute.return_value = effective
+                return request
+
+            client.projects().policies().getEffectivePolicy.side_effect = effective_policy
+            OrgPolicyCollector(_make_auth()).collect(inv, projects, organization_id)
+        return inv, names, PROJECT_CONSTRAINTS
+
+    def test_every_project_is_read_not_only_the_first_20(self):
+        projects = [f"proj-{n:03d}" for n in range(45)]
+        inv, names, constraints = self._collect(projects, {"spec": {"rules": [{"denyAll": True}]}})
+        assert len(names) == 45 * len(constraints)
+        assert "projects/proj-044/policies/compute.vmExternalIpAccess" in names
+        effective = [p for p in inv.org_policies if p.effective]
+        assert {p.resource for p in effective} == {f"projects/{p}" for p in projects}
+        assert len(effective) == 45 * len(constraints)
+
+    def test_an_unreadable_project_is_a_gap_and_the_others_are_kept(self):
+        def effective(name: str) -> dict:
+            if name.startswith("projects/proj-bad/"):
+                raise RuntimeError("HTTP 403 Permission denied")
+            return {"spec": {}}
+
+        inv, _, _ = self._collect(["proj-ok", "proj-bad"], effective)
+        assert "orgpolicy.googleapis.com" in inv.skipped_apis.get("proj-bad", [])
+        assert {p.resource for p in inv.org_policies if p.effective} == {"projects/proj-ok"}
+
+    def test_inherited_enforcement_is_not_a_finding(self):
+        from gcp_abuse_scanner.checks.crypto_mining.cm_compute_extended import (
+            CM002OrgPolicyExternalIPNotRestricted,
+        )
+
+        def effective(name: str) -> dict:
+            # proj-a inherits denyAll from the organization; proj-b allows everything.
+            if name.startswith("projects/proj-a/"):
+                return {"spec": {"rules": [{"denyAll": True}]}}
+            return {"spec": {"rules": [{"allowAll": True}]}}
+
+        inv, _, _ = self._collect(["proj-a", "proj-b"], effective, organization_id="123")
+        findings = CM002OrgPolicyExternalIPNotRestricted().evaluate(inv)
+        flagged = {f.resource.resource_id for f in findings}
+        assert "projects/proj-a" not in flagged
+        assert "projects/proj-b" in flagged
+
+    def test_org_level_checks_ignore_effective_project_policies(self):
+        from gcp_abuse_scanner.checks.common.cmn_extended import CMN005OrgSecurityPoliciesAbsent
+
+        # Effective policies are never empty; CMN-005 must still see the organization's
+        # policies as not set.
+        inv, _, _ = self._collect(
+            ["proj-a"], {"spec": {"rules": [{"enforce": True}]}}, organization_id="123"
+        )
+        assert CMN005OrgSecurityPoliciesAbsent().evaluate(inv)
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # RecommenderCollector
 # ─────────────────────────────────────────────────────────────────────────────
@@ -974,17 +1050,22 @@ class TestFailuresAreRecordedAsCoverageGaps:
         assert inv.org_policies == []  # nothing recorded as "not configured"
 
     def test_org_policy_404_still_means_not_configured(self):
+        """On the organization, a 404 is "not set there" (``{}``); projects read their
+        effective policy, which always exists."""
         from gcp_abuse_scanner.collectors.org_policy import OrgPolicyCollector
 
         inv = _inventory_with_apis("orgpolicy.googleapis.com")
         with patch("googleapiclient.discovery.build") as mock_build:
             client = MagicMock()
             mock_build.return_value = client
-            client.projects().policies().get().execute.side_effect = RuntimeError("HTTP 404")
-            OrgPolicyCollector(_make_auth()).collect(inv, ["proj-1"])
+            client.organizations().policies().get().execute.side_effect = RuntimeError("HTTP 404")
+            client.projects().policies().getEffectivePolicy().execute.return_value = {"spec": {}}
+            OrgPolicyCollector(_make_auth()).collect(inv, ["proj-1"], organization_id="123")
 
         assert inv.skipped_apis == {}
-        assert inv.org_policies and all(p.policy == {} for p in inv.org_policies)
+        org = [p for p in inv.org_policies if not p.effective]
+        assert org and all(p.policy == {} for p in org)
+        assert all(p.resource == "organizations/123" for p in org)
 
     def test_org_policy_org_level_failure_is_recorded_as_a_collector_error(self):
         from gcp_abuse_scanner.collectors.org_policy import OrgPolicyCollector
