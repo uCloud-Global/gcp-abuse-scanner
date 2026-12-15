@@ -1671,3 +1671,68 @@ class TestCM060NoBudgetAlert:
         check = CM060NoBudgetAlert()
         findings = check.evaluate(inventory)
         assert findings == []
+
+
+# ---------------------------------------------------------------------------
+# Org policy findings belong to the node the policy is set on (CM-002, CM-011)
+# ---------------------------------------------------------------------------
+
+
+class TestOrgPolicyFindingProject:
+    """Before 0.1.7 every org policy finding carried the first project of the scan, also for
+    the organization and for the other projects' policies (found in production: a report
+    grouped by project listed all of them under one unrelated project)."""
+
+    def _inventory(self, constraint: str, policy: dict[str, object]) -> ResourceInventory:
+        return ResourceInventory(
+            project_ids=["aaa-first", "bbb-second"],
+            organization_id="123456789",
+            org_policies=[
+                OrgPolicy(resource=resource, constraint=constraint, policy=policy)
+                for resource in (
+                    "organizations/123456789",
+                    "folders/42",
+                    "projects/aaa-first",
+                    "projects/bbb-second",
+                )
+            ],
+        )
+
+    def test_cm002_each_policy_on_its_node(self) -> None:
+        inventory = self._inventory(
+            "constraints/compute.vmExternalIpAccess", {"spec": {"rules": [{"allowAll": True}]}}
+        )
+        findings = CM002OrgPolicyExternalIPNotRestricted().evaluate(inventory)
+        nodes = {
+            f.resource.resource_id: (f.resource.project_id, f.resource.resource_type)
+            for f in findings
+        }
+        assert nodes == {
+            "organizations/123456789": ("", "cloudresourcemanager.googleapis.com/Organization"),
+            "folders/42": ("", "cloudresourcemanager.googleapis.com/Folder"),
+            "projects/aaa-first": ("aaa-first", "cloudresourcemanager.googleapis.com/Project"),
+            "projects/bbb-second": ("bbb-second", "cloudresourcemanager.googleapis.com/Project"),
+        }
+
+    def test_cm011_each_policy_on_its_node(self) -> None:
+        inventory = self._inventory("constraints/gcp.resourceLocations", {})
+        findings = CM011NoResourceLocationRestriction().evaluate(inventory)
+        assert {f.resource.resource_id: f.resource.project_id for f in findings} == {
+            "organizations/123456789": "",
+            "folders/42": "",
+            "projects/aaa-first": "aaa-first",
+            "projects/bbb-second": "bbb-second",
+        }
+
+    def test_not_configured_belongs_to_no_project_and_keeps_its_id(self) -> None:
+        inventory = ResourceInventory(
+            project_ids=["aaa-first"], organization_id="123456789", org_policies=[]
+        )
+        for check in (
+            CM002OrgPolicyExternalIPNotRestricted(),
+            CM011NoResourceLocationRestriction(),
+        ):
+            [finding] = check.evaluate(inventory)
+            assert finding.resource.project_id == ""
+            # Same id as 0.1.6, so suppressions and caches keyed by it keep working.
+            assert finding.finding_id.startswith(f"{check.check_id}-aaa-first-")
